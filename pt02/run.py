@@ -3,16 +3,20 @@
 # Создан: 19.11.2026
 # Автор: Измайлов С.В.
 # Проект: Технологии глубокого обучения и нейронных сетей, работа pt02
-# Описание: Первый этап второй лабораторной: подготовка корпуса и применение
-#           BPE-токенизатора, обученного в первой лабораторной работе.
+# Описание: Этапы 1–2 второй лабораторной: подготовка корпуса, BPE,
+#           собственная архитектура decoder-only Transformer на PyTorch.
 # ============================================================================
-"""Подготовить поток BPE-токенов для будущего обучения трансформера."""
+"""Подготовить BPE-токены и создать декодерный трансформер без обучения."""
 
 import argparse
 import json
 from pathlib import Path
 import re
 from urllib.request import urlopen
+
+import torch
+from torch import nn
+from torch.nn import functional as F
 
 
 # Путь к файлам определяется расположением скрипта, а не текущей папкой консоли.
@@ -140,6 +144,163 @@ def inspect_data(bpe_file: Path) -> None:
     print(f"Обратная сборка: {tokenizer.decode(example_ids)}")
 
 
+
+class CausalSelfAttention(nn.Module):
+    """Считать многоголовое внимание без просмотра будущих токенов."""
+
+    def __init__(self, d_model: int, n_heads: int, context: int) -> None:
+        """Создать три обучаемые проекции Q/K/V и объединение голов.
+
+        Args:
+            d_model: Размер вектора каждого токена.
+            n_heads: Число независимых голов внимания.
+            context: Максимальная длина окна, для которого строится маска.
+        """
+        super().__init__()
+        if d_model % n_heads != 0:
+            raise ValueError("d_model должен делиться на n_heads")
+
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
+        self.query = nn.Linear(d_model, d_model)
+        self.key = nn.Linear(d_model, d_model)
+        self.value = nn.Linear(d_model, d_model)
+        self.output = nn.Linear(d_model, d_model)
+
+        # Нижний треугольник разрешает позиции видеть себя и всё слева.
+        # register_buffer сохраняет маску вместе с моделью, но не обучает её.
+        mask = torch.tril(torch.ones(context, context, dtype=torch.bool))
+        self.register_buffer("causal_mask", mask)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Вернуть контекстные представления размерности (batch, time, d_model)."""
+        batch, time, d_model = x.shape
+
+        # Каждую из трёх проекций делим на независимые головы.
+        # (B, T, C) -> (B, H, T, C/H).
+        def split_heads(values: torch.Tensor) -> torch.Tensor:
+            return values.reshape(batch, time, self.n_heads, self.head_dim).transpose(1, 2)
+
+        q = split_heads(self.query(x))
+        k = split_heads(self.key(x))
+        v = split_heads(self.value(x))
+
+        # Оценка сходства между каждым запросом и ключом.
+        # Масштабирование предотвращает слишком резкий softmax.
+        scores = (q @ k.transpose(-2, -1)) * (self.head_dim ** -0.5)
+
+        # Все ячейки выше диагонали исключены ДО softmax.
+        # В будущем будет лежать правильный следующий токен; подглядывать нельзя.
+        scores = scores.masked_fill(~self.causal_mask[:time, :time], float("-inf"))
+        weights = F.softmax(scores, dim=-1)
+
+        # Усредняем векторы V с вычисленными весами, затем соединяем головы.
+        attended = weights @ v
+        attended = attended.transpose(1, 2).contiguous().reshape(batch, time, d_model)
+        return self.output(attended)
+
+
+class TransformerBlock(nn.Module):
+    """Один слой декодера: внимание и MLP с нормализацией и остатками."""
+
+    def __init__(self, d_model: int, n_heads: int, d_ff: int, context: int) -> None:
+        """Собрать обе части слоя и два блока нормализации."""
+        super().__init__()
+        self.attention_norm = nn.LayerNorm(d_model)
+        self.attention = CausalSelfAttention(d_model, n_heads, context)
+        self.feedforward_norm = nn.LayerNorm(d_model)
+        self.feedforward = nn.Sequential(
+            nn.Linear(d_model, d_ff),
+            nn.GELU(),
+            nn.Linear(d_ff, d_model),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Пропустить представления через внимание, затем полносвязную сеть."""
+        # Остаточные связи сохраняют исходный сигнал и облегчают обучение.
+        x = x + self.attention(self.attention_norm(x))
+        x = x + self.feedforward(self.feedforward_norm(x))
+        return x
+
+
+class TinyTransformer(nn.Module):
+    """Небольшой decoder-only Transformer для предсказания следующего BPE-токена."""
+
+    def __init__(
+        self,
+        vocab_size: int,
+        d_model: int = 128,
+        n_layers: int = 4,
+        n_heads: int = 4,
+        d_ff: int = 512,
+        context: int = 128,
+    ) -> None:
+        """Собрать модель с параметрами, рекомендованными в лабораторной."""
+        super().__init__()
+        self.context = context
+        self.token_embedding = nn.Embedding(vocab_size, d_model)
+        self.position_embedding = nn.Embedding(context, d_model)
+        self.blocks = nn.ModuleList([
+            TransformerBlock(d_model, n_heads, d_ff, context)
+            for _ in range(n_layers)
+        ])
+        self.final_norm = nn.LayerNorm(d_model)
+        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+
+    def forward(self, token_ids: torch.Tensor) -> torch.Tensor:
+        """Для каждого входного токена вернуть оценки всех токенов словаря.
+
+        Args:
+            token_ids: Индексы BPE-токенов формы (batch, time).
+
+        Returns:
+            Логиты формы (batch, time, vocab_size), пока не вероятности.
+        """
+        batch, time = token_ids.shape
+        if time > self.context:
+            raise ValueError(f"Длина {time} превышает контекст {self.context}")
+
+        positions = torch.arange(time, device=token_ids.device)
+        x = self.token_embedding(token_ids) + self.position_embedding(positions)
+        for block in self.blocks:
+            x = block(x)
+        return self.lm_head(self.final_norm(x))
+
+
+def inspect_model(bpe_file: Path) -> None:
+    """Создать НЕобученную модель и проверить размеры и причинную маску."""
+    torch.manual_seed(42)
+    train_words, val_words = load_words()
+    tokenizer = BPETokenizer(bpe_file, train_words + val_words)
+    model = TinyTransformer(vocab_size=len(tokenizer.id_to_token)).eval()
+
+    # Берём небольшой реальный фрагмент текста из первого этапа.
+    example_ids = tokenizer.encode_words(train_words[:8])[:12]
+    token_ids = torch.tensor([example_ids], dtype=torch.long)
+    with torch.inference_mode():
+        logits = model(token_ids)
+
+        # Меняем ПОСЛЕДНИЙ токен и смотрим, изменились ли ответы раньше него.
+        # Если маска корректна, будущий токен не влияет на предыдущие позиции.
+        changed_ids = token_ids.clone()
+        changed_ids[0, -1] = (changed_ids[0, -1] + 1) % len(tokenizer.id_to_token)
+        changed_logits = model(changed_ids)
+        causal_ok = torch.allclose(
+            logits[:, :-1], changed_logits[:, :-1], atol=1e-6, rtol=1e-5,
+        )
+    if not causal_ok:
+        raise AssertionError("Маска не предотвращает просмотр будущего")
+
+    n_params = sum(parameter.numel() for parameter in model.parameters())
+    print("Архитектура: decoder-only Transformer")
+    print(f"Размер словаря: {len(tokenizer.id_to_token)}")
+    print("Ширина: 128; слоёв: 4; голов: 4; контекст: 128")
+    print(f"Обучаемых параметров: {n_params}")
+    print(f"Форма входа: {tuple(token_ids.shape)}")
+    print(f"Форма выхода (логиты): {tuple(logits.shape)}")
+    print("Проверка причинной маски: ПРОЙДЕНА")
+    print("Модель пока не обучена: её прогнозы случайны.")
+
 def main() -> None:
     """Разобрать параметры запуска и выполнить доступный этап работы."""
     parser = argparse.ArgumentParser()
@@ -149,7 +310,15 @@ def main() -> None:
         "--inspect-data", action="store_true",
         help="проверить подготовку текста и BPE без обучения",
     )
+    parser.add_argument(
+        "--inspect-model", action="store_true",
+        help="проверить архитектуру трансформера без обучения",
+    )
     args = parser.parse_args()
+
+    if args.inspect_model:
+        inspect_model(args.bpe)
+        return
 
     if args.inspect_data:
         inspect_data(args.bpe)
