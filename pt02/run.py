@@ -3,14 +3,16 @@
 # Создан: 19.11.2026
 # Автор: Измайлов С.В.
 # Проект: Технологии глубокого обучения и нейронных сетей, работа pt02
-# Описание: Этапы 1–4 второй лабораторной: BPE, decoder-only Transformer,
-#           обучение и генерация текста разными способами.
+# Описание: Вторая лабораторная: BPE, собственный decoder-only Transformer,
+#           обучение, генерация, сравнение с биграммами и отчёт.
 # ============================================================================
-"""Строить и обучать трансформер, генерировать текст с разными настройками."""
+"""Обучить собственный трансформер, оценить качество и сохранить отчёт."""
 
 import argparse
+from collections import Counter, defaultdict
 import csv
 import json
+import math
 from pathlib import Path
 import re
 import time
@@ -677,6 +679,288 @@ def train_model(
     return model, tokenizer, train_words, val_words
 
 
+
+class BigramEvaluator:
+    """Оценивать вероятность следующего слова по счётчикам из первой работы.
+
+    В отличие от трансформера, биграммы работают с целыми словами. Сглаживание
+    alpha=0.01 и формула вероятности совпадают с BigramModel из pt01/run.py.
+    """
+
+    def __init__(self, train_words: list[str], alpha: float = 0.01) -> None:
+        """Подсчитать частоты соседних слов только в обучающей части.
+
+        Args:
+            train_words: Исходный упорядоченный поток обучающих слов.
+            alpha: Положительная добавка для ранее не встречавшихся переходов.
+        """
+        if alpha <= 0:
+            raise ValueError("Сглаживание должно быть положительным")
+        self.alpha = alpha
+        self.vocab_size = len(set(train_words))
+        self.context_counts = Counter(train_words[:-1])
+        self.pair_counts: dict[str, Counter[str]] = defaultdict(Counter)
+        for previous, following in zip(train_words, train_words[1:]):
+            self.pair_counts[previous][following] += 1
+
+    def evaluate(self, words: list[str]) -> tuple[int, float]:
+        """Вернуть число проверенных переходов и сумму -ln P(слово | предыдущее).
+
+        Первое слово проверочного отрывка выступает контекстом, поэтому
+        считаются переходы начиная со второго слова, как в pt01.
+        """
+        nats = 0.0
+        for previous, current in zip(words, words[1:]):
+            pair_count = self.pair_counts.get(previous, {}).get(current, 0)
+            denominator = self.context_counts[previous] + self.alpha * self.vocab_size
+            probability = (pair_count + self.alpha) / denominator
+            nats -= math.log(probability)
+        return len(words) - 1, nats
+
+
+@torch.inference_mode()
+def evaluate_transformer_tokens(
+    model: TinyTransformer, tokens: list[int], prefix_tokens: int,
+) -> tuple[int, float]:
+    """Суммировать -ln P(правильный BPE-токен) на проверочном отрывке.
+
+    Для экономии памяти последовательность идёт окнами из 128 токенов.
+    Первые токены каждого окна дают контекст следующим: один и тот же токен
+    никогда не оценивается дважды. Первое целое СЛОВО служит контекстом:
+    его BPE-токены не оцениваются, как и в биграммном сравнении.
+
+    Args:
+        model: Обученный трансформер, весов не изменяем.
+        tokens: BPE-поток первых 300 или 2000 проверочных слов.
+        prefix_tokens: Длина первого слова в токенах — не входит в оценку.
+
+    Returns:
+        Число предсказанных токенов и суммарный отрицательный логарифм.
+    """
+    model.eval()
+    device = next(model.parameters()).device
+    nats_total = 0.0
+    predicted_tokens = 0
+
+    for start in range(0, len(tokens) - 1, model.context):
+        # Вход длиной T отвечает за следующие T токенов.
+        # Граничный токен следующего окна повторяется лишь как КОНТЕКСТ.
+        segment = tokens[start:start + model.context + 1]
+        if len(segment) <= 1:
+            continue
+        input_ids = torch.tensor([segment[:-1]], dtype=torch.long, device=device)
+        expected = torch.tensor(segment[1:], dtype=torch.long, device=device)
+        predictions = model(input_ids)[0]
+        # Целевая позиция в исходном потоке = start + 1 + индекс в expected.
+        # Пропускаем ВСЕ подслова первого проверочного слова, не только его
+        # первый BPE-токен: обе модели оценивают одни и те же целые слова.
+        skipped = max(0, prefix_tokens - (start + 1))
+        if skipped >= len(expected):
+            continue
+        nats_total += float(F.cross_entropy(
+            predictions[skipped:], expected[skipped:], reduction="sum",
+        ).item())
+        predicted_tokens += len(expected) - skipped
+
+    if predicted_tokens != len(tokens) - prefix_tokens:
+        raise AssertionError("При оценке трансформера пропущены проверочные токены")
+    return predicted_tokens, nats_total
+
+
+def score_record(tokens: int, nats_total: float, words: int) -> dict:
+    """Перевести суммарный loss к натам и перплексии на одно слово."""
+    nats_per_word = nats_total / words
+    return {
+        "tokens": tokens,
+        "nats_total": nats_total,
+        "nats_per_word": nats_per_word,
+        "ppl_per_word": math.exp(nats_per_word),
+    }
+
+
+def save_evaluation(
+    model: TinyTransformer, tokenizer: BPETokenizer,
+    train_words: list[str], val_words: list[str], fast: bool,
+) -> dict:
+    """Сравнить обе модели на одних первых 300/2000 проверочных словах.
+
+    Важно: каждая модель считает loss в СВОИХ единицах (слова или BPE),
+    а нормировка у обеих общая: число слов выбранного отрывка.
+    Благодаря этому нельзя ошибочно сравнить loss «на BPE-токен» с loss
+    «на слово» напрямую: количество BPE-токенов на слово неодинаково.
+    """
+    words = val_words[:300 if fast else 2000]
+    if len(words) < 300:
+        raise ValueError("Для сравнения нужно хотя бы 300 проверочных слов")
+
+    baseline = BigramEvaluator(train_words, alpha=0.01)
+    bigram_count, bigram_nats = baseline.evaluate(words)
+    bpe_tokens = tokenizer.encode_words(words)
+    first_word_tokens = len(tokenizer.encode_word(words[0]))
+    tiny_count, tiny_nats = evaluate_transformer_tokens(
+        model, bpe_tokens, prefix_tokens=first_word_tokens,
+    )
+
+    report = {
+        "words": len(words),
+        "bigram": {
+            **score_record(bigram_count, bigram_nats, len(words)),
+            "alpha": baseline.alpha,
+        },
+        "tiny": score_record(tiny_count, tiny_nats, len(words)),
+    }
+    ARTIFACTS.mkdir(parents=True, exist_ok=True)
+    (ARTIFACTS / "eval.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
+    )
+    print(
+        f"Сравнение на {len(words)} словах: "
+        f"bigram={report['bigram']['nats_per_word']:.3f}, "
+        f"tiny={report['tiny']['nats_per_word']:.3f} нат/слово",
+        flush=True,
+    )
+    print("Сохранён файл eval.json", flush=True)
+    return report
+
+
+def write_readme() -> None:
+    """Сформировать итоговые три раздела README из реальных артефактов.
+
+    README перезаписывается после КАЖДОГО полноценного или быстрого прогона,
+    чтобы таблицы и выводы соответствовали конкретным весам и результатам,
+    а не заранее придуманным числам. Бонусы намеренно не включены.
+    """
+    config = json.loads((ARTIFACTS / "tiny_config.json").read_text(encoding="utf-8"))
+    samples = json.loads((ARTIFACTS / "samples.json").read_text(encoding="utf-8"))
+    generation = json.loads((ARTIFACTS / "generation.json").read_text(encoding="utf-8"))
+    evaluation = json.loads((ARTIFACTS / "eval.json").read_text(encoding="utf-8"))
+    with (ARTIFACTS / "train_curve.csv").open(encoding="utf-8", newline="") as fh:
+        curve = list(csv.DictReader(fh))
+
+    mode = "быстрого" if config["steps"] == 200 else "полного"
+    winner = "трансформер" if (
+        evaluation["tiny"]["nats_per_word"] < evaluation["bigram"]["nats_per_word"]
+    ) else "биграммный метод"
+    initial = float(curve[0]["val_loss"])
+    final = float(curve[-1]["val_loss"])
+    lines = [
+        "# Лабораторная работа № 2. Свой трансформер: обучение и генерация",
+        "",
+        "**Автор:** Измайлов С. В.  ",
+        "**Курс:** Технологии глубокого обучения и нейронных сетей  ",
+        "**Данные:** Л. Н. Толстой, «Война и мир»",
+        "",
+        "## 1. Что сделано",
+        "",
+        "В одном `pt02/run.py` реализован decoder-only Transformer на PyTorch.",
+        "Корпус нормализуется, последние 10% слов остаются для проверки.",
+        "Используются 1500 обученных в первой работе слияний BPE из `pt01/artifacts/bpe.json`.",
+        "Слова кодируются последовательностями BPE-токенов с маркером конца слова `</w>`.",
+        "",
+        "Модель содержит эмбеддинги токенов и позиций, 4 блока, в каждом 4 головы",
+        "причинного внимания (Q/K/V, softmax, нижняя треугольная маска), MLP,",
+        "LayerNorm и остаточные связи. Готовые классы внимания не использовались.",
+        "Обучение: AdamW, cross-entropy на предсказании следующего токена, фиксированный seed.",
+        "Реализованы генерация greedy, температуры 0.7/1.5, top-p 0.9,",
+        "поиск зацикливания и сравнение с биграммами при сглаживании α=0.01.",
+        "",
+        "Запуск: `python pt02/run.py` — полный режим;",
+        "`python pt02/run.py --fast` — быстрый проверочный режим.",
+        "Артефакты лежат в `pt02/artifacts/`; веса нейросети не сохраняются.",
+        "",
+        "## 2. Что получилось",
+        "",
+        f"Результаты **{mode}** прогона: **{config['n_params']:,}** обучаемых параметров, "
+        f"словарь из **{config['vocab_size']}** токенов,",
+        f"**{config['steps']}** шагов, батч **{config['batch']}**,",
+        f"время обучения **{config['train_minutes']:.2f} мин** "
+        f"на устройстве `{config['device']}`.",
+        "",
+        "### Кривая обучения",
+        "",
+        "| Шаг | Train loss | Validation loss |",
+        "|---:|---:|---:|",
+    ]
+    for row in curve:
+        lines.append(
+            f"| {int(row['step'])} | {float(row['train_loss']):.3f} | "
+            f"{float(row['val_loss']):.3f} |"
+        )
+    lines += [
+        "",
+        f"Validation loss снизился с **{initial:.3f}** до **{final:.3f}**.",
+        "",
+        "### Образцы по ходу обучения",
+        "",
+        "Одна и та же затравка «князь андрей», 60 новых BPE-токенов, температура 0.8:",
+        "",
+    ]
+    for row in samples["samples"]:
+        # Все строки имеют исходную затравку; тексты содержат лишь слова/пробелы.
+        lines.extend([f"**Шаг {row['step']}**", "", f"> {row['text']}", ""])
+
+    lines.extend([
+        "### Способы генерации",
+        "",
+        "| Режим | Температура | Top-p | Первое повторение четверки |",
+        "|---|---:|---:|---:|",
+    ])
+    for row in generation["runs"]:
+        p = "—" if row["top_p"] is None else str(row["top_p"])
+        loop = row.get("loop_start")
+        loop_text = "—" if row["name"] != "greedy" else (
+            "не найдено" if loop is None else str(loop)
+        )
+        lines.append(f"| {row['name']} | {row['temperature']} | {p} | {loop_text} |")
+    lines.extend([
+        "",
+        "Полные тексты и номера выбранных токенов лежат в `artifacts/generation.json`.",
+        "",
+        "### Сравнение моделей",
+        "",
+        f"Первые **{evaluation['words']}** слов отложенной части корпуса:",
+        "",
+        "| Модель | Оценено токенов/переходов | Нат/слово | Perplexity/слово |",
+        "|---|---:|---:|---:|",
+    ])
+    for name, title in (("bigram", "Биграммы, α=0.01"), ("tiny", "Трансформер")):
+        row = evaluation[name]
+        lines.append(
+            f"| {title} | {row['tokens']} | {row['nats_per_word']:.3f} | "
+            f"{row['ppl_per_word']:.2f} |"
+        )
+    lines += [
+        "",
+        f"По этому показателю выиграл **{winner}**: меньше нат на слово означает",
+        "более высокую вероятность проверочного текста.",
+        "Это не очевидно заранее: у трансформера около миллиона обучаемых параметров,",
+        "у счётчиков — множество отдельных частотных переходов между словами.",
+        "Для обоих методов сумма отрицательных логарифмов разделена на одинаковое",
+        "число проверочных слов, хотя один метод предсказывает BPE-токены, другой — слова.",
+        "Первое слово отрывка используется как контекст и не оценивается ни одним методом.",
+        "",
+        "## 3. Что не получилось и почему",
+        "",
+        "Даже после обучения модель генерирует обрывки слов, повторения и фразы,",
+        "которые не всегда согласованы по смыслу. Данных примерно 750 тысяч BPE-токенов,",
+        "контекст ограничен 128 токенами, а сама модель очень маленькая.",
+        "Она раньше выучивает частые сочетания, чем устойчивый длинный сюжет.",
+        "",
+        "Жадный режим на каждом шаге берёт самый вероятный токен без случайности.",
+        "Поэтому, попав в повторяющийся контекст, он может продолжать цикл.",
+        "Температура 0.7 обычно снижает случайность; 1.5 делает текст разнообразнее,",
+        "но добавляет бессмысленные сочетания. Top-p 0.9 отбрасывает хвост",
+        "низких вероятностей, сохраняя случайный выбор из основной массы.",
+        "Обнаружение повторной четверки ещё не доказывает бесконечный цикл,",
+        "но позволяет зафиксировать ранний признак повторения.",
+        "",
+        "Бонусы Qwen, KV-кэша и масштабирующих экспериментов не выполнялись:",
+        "цель работы — реализация собственного трансформера.",
+        "",
+    ]
+    (HERE / "README.md").write_text("\n".join(lines), encoding="utf-8")
+    print("Сформирован отчёт pt02/README.md из реальных артефактов", flush=True)
+
 def main() -> None:
     """Разобрать параметры запуска и выполнить доступный этап работы."""
     parser = argparse.ArgumentParser()
@@ -722,9 +1006,13 @@ def main() -> None:
         save_generation(model, tokenizer, fast=args.fast)
         return
 
-    # Финальный пункт — сравнение с биграммами — оставляем для этапа 5.
-    # Заглушка сохраняет пропуск полных тестов CI до готовности всех артефактов.
-    raise NotImplementedError("Сравнение моделей и итоговый отчёт будут добавлены позже")
+    # Без специальных флагов выполняем весь контракт задания одним запуском.
+    model, tokenizer, train_words, val_words = train_model(
+        args.bpe, fast=args.fast, record_samples=True,
+    )
+    save_generation(model, tokenizer, fast=args.fast)
+    save_evaluation(model, tokenizer, train_words, val_words, fast=args.fast)
+    write_readme()
 
 
 if __name__ == "__main__":
