@@ -3,10 +3,10 @@
 # Создан: 19.11.2026
 # Автор: Измайлов С.В.
 # Проект: Технологии глубокого обучения и нейронных сетей, работа pt02
-# Описание: Этапы 1–3 второй лабораторной: подготовка BPE-данных,
-#           собственный decoder-only Transformer и цикл обучения с оценкой loss.
+# Описание: Этапы 1–4 второй лабораторной: BPE, decoder-only Transformer,
+#           обучение и генерация текста разными способами.
 # ============================================================================
-"""Готовить данные, строить трансформер и обучать его предсказывать токены."""
+"""Строить и обучать трансформер, генерировать текст с разными настройками."""
 
 import argparse
 import csv
@@ -303,6 +303,156 @@ def inspect_model(bpe_file: Path) -> None:
     print("Проверка причинной маски: ПРОЙДЕНА")
     print("Модель пока не обучена: её прогнозы случайны.")
 
+
+class TextGenerator:
+    """Генерировать текст обученным трансформером с исходным BPE-словарём."""
+
+    def __init__(self, model: TinyTransformer, tokenizer: BPETokenizer) -> None:
+        """Сохранить модель и токенизатор для последовательной генерации.
+
+        Args:
+            model: Наша модель, обученная на BPE-токенах.
+            tokenizer: Те же слияния и номера токенов, что при обучении.
+        """
+        self.model = model
+        self.tokenizer = tokenizer
+
+    @torch.inference_mode()
+    def generate(
+        self,
+        prompt: str,
+        max_new_tokens: int,
+        temperature: float = 1.0,
+        top_p: float | None = None,
+    ) -> tuple[str, list[int]]:
+        """Продолжить затравку и вернуть текст и номера ТОЛЬКО новых токенов.
+
+        Args:
+            prompt: Начальные слова для модели, например «князь андрей».
+            max_new_tokens: Сколько новых BPE-токенов нужно выбрать.
+            temperature: Температура распределения; ноль — жадный выбор.
+            top_p: Порог накопленной вероятности для nucleus sampling.
+
+        Returns:
+            Полный текст с затравкой и список добавленных идентификаторов.
+        """
+        if max_new_tokens < 0:
+            raise ValueError("max_new_tokens должен быть неотрицательным")
+        if temperature < 0:
+            raise ValueError("temperature не может быть отрицательной")
+        if top_p is not None and not (0 < top_p <= 1):
+            raise ValueError("top_p должен лежать в интервале (0, 1]")
+
+        # Повторяем нормализацию из первой работы: «ё» -> «е», без пунктуации.
+        words = WORD_PATTERN.findall(prompt.lower().replace("ё", "е"))
+        if not words:
+            raise ValueError("В затравке нет русских слов")
+        prompt_ids = self.tokenizer.encode_words(words)
+        sequence = list(prompt_ids)
+        generated: list[int] = []
+        device = next(self.model.parameters()).device
+
+        # В режиме генерации dropout и накопление градиентов не нужны.
+        self.model.eval()
+        for _ in range(max_new_tokens):
+            # Контекст ограничен 128 токенами: длинный префикс обрезаем слева.
+            context_ids = sequence[-self.model.context:]
+            inputs = torch.tensor([context_ids], dtype=torch.long, device=device)
+            logits = self.model(inputs)[0, -1, :]
+
+            if temperature == 0:
+                # Жадный режим всегда выбирает самый вероятный следующий токен.
+                chosen = int(torch.argmax(logits).item())
+            else:
+                # Чем выше температура, тем более плоское распределение.
+                scaled = logits / temperature
+                if top_p is not None:
+                    # Сортируем токены по вероятности и оставляем минимальный
+                    # префикс, чья суммарная вероятность достигает порога p.
+                    sorted_logits, sorted_indices = torch.sort(scaled, descending=True)
+                    sorted_probs = F.softmax(sorted_logits, dim=-1)
+                    previous_mass = torch.cumsum(sorted_probs, dim=-1) - sorted_probs
+                    sorted_logits = sorted_logits.masked_fill(
+                        previous_mass >= top_p, float("-inf"),
+                    )
+                    filtered_logits = torch.full_like(scaled, float("-inf"))
+                    filtered_logits.scatter_(0, sorted_indices, sorted_logits)
+                    scaled = filtered_logits
+
+                probabilities = F.softmax(scaled, dim=-1)
+                chosen = int(torch.multinomial(probabilities, num_samples=1).item())
+
+            sequence.append(chosen)
+            generated.append(chosen)
+
+        # Маркер </w> преобразуется в пробел, как в первой лабораторной.
+        return self.tokenizer.decode(sequence), generated
+
+
+def find_greedy_loop(ids: list[int], width: int = 4) -> int | None:
+    """Найти начало ПЕРВОЙ повторившейся четверки среди новых токенов.
+
+    Args:
+        ids: Только токены, сгенерированные после затравки.
+        width: Длина совпадающего фрагмента (в задании четыре токена).
+
+    Returns:
+        Индекс начала повторного появления, либо None, если цикла нет.
+    """
+    seen: set[tuple[int, ...]] = set()
+    for start in range(len(ids) - width + 1):
+        fragment = tuple(ids[start:start + width])
+        if fragment in seen:
+            return start
+        seen.add(fragment)
+    return None
+
+
+def save_generation(model: TinyTransformer, tokenizer: BPETokenizer, fast: bool) -> None:
+    """Записать четыре режима генерации в generation.json.
+
+    Args:
+        model: Уже обученная модель, не новая случайная инициализация.
+        tokenizer: Токенизатор первой лабораторной.
+        fast: Ограничить длину продолжения до 40 токенов вместо 80.
+    """
+    prompt = "князь андрей"
+    n_tokens = 40 if fast else 80
+    generator = TextGenerator(model, tokenizer)
+    modes = [
+        ("greedy", 0.0, None),
+        ("t0.7", 0.7, None),
+        ("t1.5", 1.5, None),
+        ("top_p0.9", 1.0, 0.9),
+    ]
+    runs = []
+    for name, temperature, top_p in modes:
+        text, ids = generator.generate(
+            prompt, n_tokens, temperature=temperature, top_p=top_p,
+        )
+        record = {
+            "name": name,
+            "temperature": temperature,
+            "top_p": top_p,
+            "text": text,
+            "ids": ids,
+            "n_tokens": len(ids),
+        }
+        if name == "greedy":
+            record["loop_start"] = find_greedy_loop(ids)
+        runs.append(record)
+        print(f"Режим {name}: {text[:180]}...", flush=True)
+
+    ARTIFACTS.mkdir(parents=True, exist_ok=True)
+    (ARTIFACTS / "generation.json").write_text(
+        json.dumps({
+            "model": "tiny", "prompt": prompt,
+            "max_new_tokens": n_tokens, "runs": runs,
+        }, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    print("Сохранён файл generation.json", flush=True)
+
 # Конфигурация не меняется между этапами, чтобы результаты можно было сравнить.
 MODEL_WIDTH = 128
 MODEL_LAYERS = 4
@@ -374,13 +524,14 @@ def evaluate_windows(model: TinyTransformer, windows: torch.Tensor) -> float:
 
 
 def train_model(
-    bpe_file: Path, fast: bool,
+    bpe_file: Path, fast: bool, record_samples: bool = False,
 ) -> tuple[TinyTransformer, BPETokenizer, list[str], list[str]]:
     """Обучить трансформер и сохранить параметры запуска и кривую потерь.
 
     Args:
         bpe_file: Результат токенизации первой лабораторной.
         fast: 200 шагов по 16 окон вместо 2000 шагов по 32 окна.
+        record_samples: Сохранить образцы на разных стадиях обучения.
 
     Returns:
         Обученная модель, токенизатор, обучающие и отложенные слова.
@@ -412,6 +563,20 @@ def train_model(
     steps = 200 if fast else 2000
     batch_size = 16 if fast else 32
     interval = 25 if fast else 100
+
+    # Один и тот же prompt нужен, чтобы сравнить качество продолжения на шагах.
+    # Генерация использует ту же модель и веса, что текущий шаг обучения.
+    generator = TextGenerator(model, tokenizer) if record_samples else None
+    sample_steps = {0, 50, 100, steps} if fast else {0, 100, 500, steps}
+    sample_rows: list[dict] = []
+
+    def capture_sample(step: int) -> None:
+        """Сохранить продолжение затравки, не влияя на градиенты обучения."""
+        if generator is None or step not in sample_steps:
+            return
+        text, _ = generator.generate("князь андрей", 60, temperature=0.8)
+        sample_rows.append({"step": step, "text": text})
+        print(f"Образец на шаге {step}: {text[:160]}...", flush=True)
 
     # Отложенные позиции выбираем один раз — иначе val_loss будет прыгать
     # не только из-за обучения, но и из-за смены проверочных фрагментов.
@@ -445,6 +610,7 @@ def train_model(
         writer.writerow([0, f"{initial_train:.6f}", f"{initial_val:.6f}"])
         stream.flush()
         print(f"Шаг    0: train_loss={initial_train:.4f}, val_loss={initial_val:.4f}", flush=True)
+        capture_sample(0)
 
         losses_since_report: list[float] = []
         for step in range(1, steps + 1):
@@ -471,6 +637,19 @@ def train_model(
                     f"val_loss={val_loss:.4f}", flush=True,
                 )
                 losses_since_report.clear()
+
+            # Образцы на промежуточных шагах, не только в конце обучения.
+            capture_sample(step)
+
+    if record_samples:
+        (ARTIFACTS / "samples.json").write_text(
+            json.dumps({
+                "prompt": "князь андрей", "temperature": 0.8,
+                "samples": sample_rows,
+            }, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        print("Сохранён файл samples.json", flush=True)
 
     elapsed_minutes = (time.perf_counter() - started) / 60
     config = {
@@ -506,6 +685,10 @@ def main() -> None:
         "--train-only", action="store_true",
         help="обучить модель и сохранить кривую потерь (без генерации)",
     )
+    parser.add_argument(
+        "--generate", action="store_true",
+        help="обучить модель и сохранить образцы и четыре режима генерации",
+    )
     parser.add_argument("--bpe", type=Path, default=BPE_FILE, help="путь к bpe.json")
     parser.add_argument(
         "--inspect-data", action="store_true",
@@ -525,13 +708,23 @@ def main() -> None:
         inspect_data(args.bpe)
         return
 
+    if args.train_only and args.generate:
+        parser.error("Укажите только один режим: --train-only или --generate")
+
     if args.train_only:
         train_model(args.bpe, fast=args.fast)
         return
 
-    # Генерация и сравнение появятся в следующих коммитах. Пока оставляем
-    # заглушку, чтобы CI не считал частичную лабораторную полностью сданной.
-    raise NotImplementedError("Генерация и сравнение моделей будут добавлены позже")
+    if args.generate:
+        model, tokenizer, _, _ = train_model(
+            args.bpe, fast=args.fast, record_samples=True,
+        )
+        save_generation(model, tokenizer, fast=args.fast)
+        return
+
+    # Финальный пункт — сравнение с биграммами — оставляем для этапа 5.
+    # Заглушка сохраняет пропуск полных тестов CI до готовности всех артефактов.
+    raise NotImplementedError("Сравнение моделей и итоговый отчёт будут добавлены позже")
 
 
 if __name__ == "__main__":
